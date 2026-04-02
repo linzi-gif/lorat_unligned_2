@@ -14,7 +14,7 @@ class LocalMetricLoggerWrapper(MetricLoggerInterface):
         self.no_name_prefix_meters = set()
         self.logger = LocalMetricLogger(delimiter=' ', print_freq=print_freq)
         # self.logger.enable_monitoring_cpu_percent()
-        self.logger.enable_monitoring_system_total_resident_set_size()
+        self.logger.enable_monitoring_current_process_resident_set_size()
         if monitor_cuda_device_memory:
             self.logger.enable_monitoring_cuda_device_memory_allocated()
         self.summary = {}

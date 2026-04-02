@@ -410,7 +410,8 @@ AutoTest.Net/
 
 # Web workbench (sass)
 .sass-cache/
-
+output/
+trackit/datasets/cache/
 # Installshield output folder
 [Ee]xpress/
 

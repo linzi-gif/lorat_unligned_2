@@ -277,7 +277,10 @@ runner:
         dtype: float16
 
     torch_compile:
-      enabled: true
+      enabled: false
+    distributed_data_parallel:
+      static_graph: false
+      find_unused_parameters: true
     detect_unused_parameters: false
 
     criteria:

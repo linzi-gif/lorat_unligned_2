@@ -8,7 +8,7 @@ import datetime
 from collections import deque
 from typing import Optional
 from trackit.miscellanies.ema import EMA
-from trackit.miscellanies.machine.mem_info import get_mem_rss
+from trackit.miscellanies.machine.mem_info import get_mem_rss, get_current_process_rss
 from trackit.miscellanies.machine.utils import sizeof_fmt
 
 
@@ -179,6 +179,9 @@ class LocalMetricLogger(object):
 
     def enable_monitoring_system_total_resident_set_size(self, name='mem'):
         self.extra_monitoring_items[name] = lambda: sizeof_fmt(get_mem_rss())
+
+    def enable_monitoring_current_process_resident_set_size(self, name='mem', include_children: bool = True):
+        self.extra_monitoring_items[name] = lambda: sizeof_fmt(get_current_process_rss(include_children=include_children))
 
     def enable_monitoring_cuda_device_max_memory_allocated(self, name='dev_mem_max', device: Optional[torch.device] = None):
         import torch.cuda

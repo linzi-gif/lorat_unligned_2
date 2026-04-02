@@ -1,16 +1,24 @@
-from typing import Tuple, Union, Iterable, Mapping
+from typing import Tuple, Union, Iterable, Mapping, Optional, Any
 import torch
 import torch.nn as nn
 from torch.nn.init import trunc_normal_
 from trackit.models.backbone.dinov2 import DinoVisionTransformer, interpolate_pos_encoding
 from .modules.patch_embed import PatchEmbedNoSizeCheck
 from .modules.head.mlp import MlpAnchorFreeHead, Mlp
+from .modules.entity_extractor import EntityExtractionConfig, TargetGuidedEntityExtractor
+from .modules.entity_geometry_interface import EntityGeometryMiningConfig, EntityGeometryMiningModule
+from .modules.cross_modal_entity_matching_interface import CrossModalEntityMatchingConfig, CrossModalEntityMatchingModule
+from .modules.entity_structure_guided_refiner import EntityStructureGuidedFeatureRefiner, EntityStructureGuidedRefinerConfig
 from .funcs.sample_data import generate_LoRAT_sample_data
 
 class LoRAT_DINOv2(nn.Module):
     def __init__(self, vit: DinoVisionTransformer,
                  template_feat_size: Tuple[int, int],
-                 search_region_feat_size: Tuple[int, int]):
+                 search_region_feat_size: Tuple[int, int],
+                 entity_extractor_cfg: Optional[Mapping[str, Any]] = None,
+                 entity_geometry_cfg: Optional[Mapping[str, Any]] = None,
+                 cross_modal_matching_cfg: Optional[Mapping[str, Any]] = None,
+                 entity_refiner_cfg: Optional[Mapping[str, Any]] = None):
         super().__init__()
         assert template_feat_size[0] <= search_region_feat_size[0] and template_feat_size[1] <= search_region_feat_size[1]
         self.z_size = template_feat_size
@@ -33,6 +41,31 @@ class LoRAT_DINOv2(nn.Module):
         self.fuse_search = Mlp(self.embed_dim * 2, out_features=self.embed_dim, num_layers=3)
         self.head = MlpAnchorFreeHead(self.embed_dim, self.x_size)
 
+        entity_cfg_dict = dict(entity_extractor_cfg or {})
+        entity_cfg_keys = EntityExtractionConfig.__dataclass_fields__.keys()
+        entity_cfg = EntityExtractionConfig(**{k: v for k, v in entity_cfg_dict.items() if k in entity_cfg_keys})
+        self.entity_extractor_v = TargetGuidedEntityExtractor(self.embed_dim, self.x_size, entity_cfg)
+        self.entity_extractor_i = TargetGuidedEntityExtractor(self.embed_dim, self.x_size, entity_cfg)
+
+        geometry_cfg_dict = dict(entity_geometry_cfg or {})
+        geometry_cfg_keys = EntityGeometryMiningConfig.__dataclass_fields__.keys()
+        geometry_cfg = EntityGeometryMiningConfig(**{k: v for k, v in geometry_cfg_dict.items() if k in geometry_cfg_keys})
+        self.entity_geometry_interface = EntityGeometryMiningModule(self.embed_dim, geometry_cfg)
+
+        matcher_cfg_dict = dict(cross_modal_matching_cfg or {})
+        matcher_cfg_keys = CrossModalEntityMatchingConfig.__dataclass_fields__.keys()
+        matcher_cfg = CrossModalEntityMatchingConfig(**{k: v for k, v in matcher_cfg_dict.items() if k in matcher_cfg_keys})
+        self.cross_modal_entity_matching_interface = CrossModalEntityMatchingModule(geometry_cfg.graph_hidden_dim, matcher_cfg)
+
+        refiner_cfg_dict = dict(entity_refiner_cfg or {})
+        refiner_cfg_keys = EntityStructureGuidedRefinerConfig.__dataclass_fields__.keys()
+        refiner_cfg = EntityStructureGuidedRefinerConfig(**{k: v for k, v in refiner_cfg_dict.items() if k in refiner_cfg_keys})
+        self.entity_structure_guided_refiner = EntityStructureGuidedFeatureRefiner(
+            self.embed_dim,
+            geometry_cfg.graph_hidden_dim,
+            refiner_cfg,
+        )
+
     def forward(self, z: torch.Tensor, x: torch.Tensor, d: torch.Tensor,
                 z_feat_mask: torch.Tensor, zi_feat_mask: torch.Tensor,
                   d_feat_mask: torch.Tensor, di_feat_mask: torch.Tensor):
@@ -42,8 +75,33 @@ class LoRAT_DINOv2(nn.Module):
         x_feat_v, x_feat_i = self._x_feat(x)
         x_feat_v = self._fusion(z_feat_v, x_feat_v, d_feat_v)
         x_feat_i = self._fusion(z_feat_i, x_feat_i, d_feat_i)
+        visible_entities = self.entity_extractor_v(z_feat_v, d_feat_v, x_feat_v)
+        infrared_entities = self.entity_extractor_i(z_feat_i, d_feat_i, x_feat_i)
+        visible_geometry = self.entity_geometry_interface(visible_entities)
+        infrared_geometry = self.entity_geometry_interface(infrared_entities)
+        cross_modal_matching = self.cross_modal_entity_matching_interface(visible_geometry, infrared_geometry)
+        x_feat_v, x_feat_i, refinement_outputs = self.entity_structure_guided_refiner(
+            x_feat_v,
+            x_feat_i,
+            visible_entities,
+            infrared_entities,
+            visible_geometry,
+            infrared_geometry,
+            cross_modal_matching,
+        )
         x_feat = self._fuse_search(x_feat_v, x_feat_i)
-        return self.head(x_feat)
+        outputs = self.head(x_feat)
+        outputs['entity_outputs'] = {
+            'visible': visible_entities,
+            'infrared': infrared_entities,
+            'geometry': {
+                'visible': visible_geometry,
+                'infrared': infrared_geometry,
+            },
+            'cross_modal_matching': cross_modal_matching,
+            'refinement': refinement_outputs,
+        }
+        return outputs
 
     def _z_feat(self, z: torch.Tensor, z_feat_mask: torch.Tensor, zi_feat_mask: torch.Tensor):
         z_v = self.patch_embed(z[:, :3])

@@ -1,9 +1,10 @@
 from torch import nn
+from . import AuxiliaryLossConfig
 
 from trackit.miscellanies.pretty_format import pretty_format
 
 
-def build_box_with_score_map_criteria(criteria_config: dict):
+def build_box_with_score_map_criteria(criteria_config: dict, num_total_iterations: int):
     print('criteria config:\n' + pretty_format(criteria_config))
     classification_config = criteria_config['classification']
     if classification_config['type'] == 'binary_cross_entropy':
@@ -33,6 +34,11 @@ def build_box_with_score_map_criteria(criteria_config: dict):
         raise NotImplementedError(f"BBox regression type {bbox_regression_config['type']} is not implemented")
     bbox_reg_loss_weight = bbox_regression_config['weight']
 
+    auxiliary_config = criteria_config.get('auxiliary', {})
+    auxiliary_cfg_keys = AuxiliaryLossConfig.__dataclass_fields__.keys()
+    auxiliary_loss_config = AuxiliaryLossConfig(**{k: v for k, v in auxiliary_config.items() if k in auxiliary_cfg_keys})
+
     from . import SimpleCriteria
     return SimpleCriteria(cls_loss, bbox_reg_loss, iou_aware_classification_score,
-                          cls_loss_weight, bbox_reg_loss_weight, cls_loss_name, bbox_reg_loss_name)
+                          cls_loss_weight, bbox_reg_loss_weight, cls_loss_name, bbox_reg_loss_name,
+                          auxiliary_loss_config, num_total_iterations)

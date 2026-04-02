@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
-export CUDA_VISIBLE_DEVICES=2,3
+export CUDA_VISIBLE_DEVICES=0,1,2,3
 export TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas
 export NCCL_P2P_DISABLE=1
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
 
-GPU_NUM=2
+GPU_NUM=4
 output_dir="./output/"
-weight_path="/20TB/yanchengzhi/jinjiandong/Tracking/LoRAT/models/base.bin"
+weight_path="/mnt/disk1/qyh/LoRAT-Unaligned/pretrained_models/base.bin"
 timestamp=$(date +"%Y.%m.%d-%H.%M.%S")
 
 mkdir -p "$output_dir"

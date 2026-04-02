@@ -10,7 +10,7 @@ on_shared_file_system: false
 LasHeR_PATH: '/20TB/yanchengzhi/data/LasHeR/'
 RGBT234_PATH: '/data1/Datasets/Tracking/RGBT234'
 RGBT210_PATH: '/data1/Datasets/Tracking/RGBT210'
-LasHeR_Unaligned_PATH: '/20TB/fenghao/data/LasHeR_Unalined/LasHeR_Unaligned/'
+LasHeR_Unaligned_PATH: '/mnt/disk1/qyh/GOLA-main/LasHeR_Unalined/LasHeR_Unaligned_0615_'
 LUART_PATH: '/20TB/dataset/LUART/sequence/'
 
 LaSOT_PATH: ''

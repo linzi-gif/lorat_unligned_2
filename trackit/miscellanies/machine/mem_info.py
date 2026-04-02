@@ -48,3 +48,15 @@ def get_mem_usage_and_total():
     else:
         virtual_memory = psutil.virtual_memory()
         return virtual_memory.total - virtual_memory.available, virtual_memory.total
+
+
+def get_current_process_rss(include_children: bool = True):
+    process = psutil.Process(os.getpid())
+    rss = process.memory_info().rss
+    if include_children:
+        for child in process.children(recursive=True):
+            try:
+                rss += child.memory_info().rss
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+    return rss

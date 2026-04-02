@@ -25,7 +25,11 @@ def build_LoRAT_model(config: dict, model_impl_suggestions: ModelImplSuggestions
     if model_type == 'dinov2':
         from .lorat import LoRAT_DINOv2
         model = LoRAT_DINOv2(backbone, common_config['template_feat_size'],
-                                common_config['search_region_feat_size'])
+                                common_config['search_region_feat_size'],
+                                model_config.get('entity_extractor'),
+                                model_config.get('entity_geometry'),
+                                model_config.get('cross_modal_matching'),
+                                model_config.get('entity_refiner'))
     else:
         raise NotImplementedError(f"Model type '{model_type}' is not supported.")
     

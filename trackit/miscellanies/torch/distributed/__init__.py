@@ -4,6 +4,7 @@ import os
 import torch
 import sys
 from typing import Optional
+from datetime import timedelta
 
 _dist_enabled: bool = False
 
@@ -13,6 +14,16 @@ _local_rank: int = 0
 _local_world_size: int = 1
 
 _group_aux: Optional[dist.ProcessGroup] = None
+
+
+def _get_process_group_timeout() -> timedelta:
+    timeout_minutes = os.environ.get('TRACKIT_DIST_TIMEOUT_MINUTES', '360')
+    try:
+        timeout_minutes = float(timeout_minutes)
+    except ValueError:
+        timeout_minutes = 360.0
+    timeout_minutes = max(timeout_minutes, 30.0)
+    return timedelta(minutes=timeout_minutes)
 
 
 def is_dist_initialized() -> bool:
@@ -99,10 +110,18 @@ def init_torch_distributed(device: str, silent_non_local_master: bool = True, us
         dist_backend = 'nccl'
     else:
         dist_backend = 'gloo'
+    process_group_timeout = _get_process_group_timeout()
 
     _log_info('torch.distributed initializing', dist_backend, rank, world_size, local_rank, local_world_size)
-    dist.init_process_group(backend=dist_backend, init_method='env://', world_size=world_size, rank=rank)
+    dist.init_process_group(
+        backend=dist_backend,
+        init_method='env://',
+        world_size=world_size,
+        rank=rank,
+        timeout=process_group_timeout,
+    )
     _log_info('torch.distributed initialized', dist_backend, rank, world_size, local_rank, local_world_size)
+    _log_info(f'process group timeout set to {process_group_timeout}', dist_backend, rank, world_size, local_rank, local_world_size)
 
     # dist.barrier()
 
@@ -111,7 +130,7 @@ def init_torch_distributed(device: str, silent_non_local_master: bool = True, us
 
         aux_dist_backend = 'gloo'
         _log_info('torch.distributed initializing', aux_dist_backend, rank, world_size, local_rank, local_world_size)
-        _group_aux = dist.new_group(backend=aux_dist_backend)
+        _group_aux = dist.new_group(backend=aux_dist_backend, timeout=process_group_timeout)
         assert _group_aux is not None, 'Failed to create auxiliary process group'
         _log_info('torch.distributed initialized', aux_dist_backend, rank, world_size, local_rank, local_world_size)
 
