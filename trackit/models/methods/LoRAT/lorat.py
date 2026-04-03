@@ -91,16 +91,12 @@ class LoRAT_DINOv2(nn.Module):
         )
         x_feat = self._fuse_search(x_feat_v, x_feat_i)
         outputs = self.head(x_feat)
-        outputs['entity_outputs'] = {
-            'visible': visible_entities,
-            'infrared': infrared_entities,
-            'geometry': {
-                'visible': visible_geometry,
-                'infrared': infrared_geometry,
-            },
-            'cross_modal_matching': cross_modal_matching,
-            'refinement': refinement_outputs,
-        }
+        outputs['entity_outputs'] = self._pack_entity_outputs_for_criterion(
+            visible_entities,
+            infrared_entities,
+            cross_modal_matching,
+            refinement_outputs,
+        )
         return outputs
 
     def _z_feat(self, z: torch.Tensor, z_feat_mask: torch.Tensor, zi_feat_mask: torch.Tensor):
@@ -158,6 +154,32 @@ class LoRAT_DINOv2(nn.Module):
         search = torch.cat([search_v, search_i], dim=2)
         return self.fuse_search(search)
         # return search_v
+
+    @staticmethod
+    def _pack_entity_outputs_for_criterion(
+        visible_entities: Mapping[str, torch.Tensor],
+        infrared_entities: Mapping[str, torch.Tensor],
+        cross_modal_matching: Mapping[str, torch.Tensor],
+        refinement_outputs: Mapping[str, torch.Tensor],
+    ) -> Mapping[str, Mapping[str, torch.Tensor]]:
+        # Keep only the tensors that the training criterion really consumes so
+        # large research/debug intermediates can be released after forward.
+        return {
+            'visible': {
+                'response_map': visible_entities['response_map'],
+                'entity_masks_flat': visible_entities['entity_masks_flat'],
+                'entity_scores': visible_entities['entity_scores'],
+            },
+            'infrared': {
+                'response_map': infrared_entities['response_map'],
+                'entity_masks_flat': infrared_entities['entity_masks_flat'],
+                'entity_scores': infrared_entities['entity_scores'],
+            },
+            'cross_modal_matching': {
+                'entity_match_scores': cross_modal_matching['entity_match_scores'],
+            },
+            'refinement': dict(refinement_outputs),
+        }
     
     def get_sample_data(self, batch_size: int,
                         device: torch.device,

@@ -94,7 +94,7 @@ class EntityGeometryMiningModule(nn.Module):
         response_map = entity_outputs["response_map"].view(patch_features.shape[0], -1)
         peak_score_map = entity_outputs["peak_score_map"].view(patch_features.shape[0], -1)
 
-        normalized_coords, entity_scales = self._normalize_entity_coords(entity_masks, patch_coords, entity_centers)
+        normalized_coords, _ = self._normalize_entity_coords(entity_masks, patch_coords, entity_centers)
         content_scores = self._compute_content_scores(entity_masks, response_map, peak_score_map)
         node_indices, node_content_scores = self._select_structure_nodes(content_scores, normalized_coords)
 
@@ -123,19 +123,12 @@ class EntityGeometryMiningModule(nn.Module):
         graph_features = (pool_weights.unsqueeze(-1) * node_states).sum(dim=2)
 
         return {
-            "node_indices": node_indices,
             "node_content_scores": node_content_scores,
-            "node_membership": selected_membership,
             "node_patch_coords": selected_patch_coords,
             "node_coords_normalized": selected_normalized_coords,
             "node_features": node_states,
-            "node_features_input": projected_features,
             "edge_features": edge_features,
-            "edge_mask": edge_mask,
             "graph_features": graph_features,
-            "entity_scales": entity_scales,
-            "entity_centers": entity_centers,
-            "entity_scores": entity_outputs["entity_scores"],
         }
 
     def _compute_content_scores(

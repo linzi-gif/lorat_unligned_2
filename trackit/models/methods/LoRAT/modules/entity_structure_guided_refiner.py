@@ -6,6 +6,7 @@ from typing import Dict, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn.init import trunc_normal_
 
 
@@ -66,18 +67,14 @@ class EntityStructureGuidedFeatureRefiner(nn.Module):
             nn.Linear(gate_hidden_dim, 1),
         )
 
-        self.visible_refine = nn.Sequential(
-            nn.LayerNorm(embed_dim * 3),
-            nn.Linear(embed_dim * 3, embed_dim),
-            nn.GELU(),
-            nn.Linear(embed_dim, embed_dim),
-        )
-        self.infrared_refine = nn.Sequential(
-            nn.LayerNorm(embed_dim * 3),
-            nn.Linear(embed_dim * 3, embed_dim),
-            nn.GELU(),
-            nn.Linear(embed_dim, embed_dim),
-        )
+        self.visible_refine_norm = nn.LayerNorm(embed_dim * 2)
+        self.infrared_refine_norm = nn.LayerNorm(embed_dim * 2)
+        self.visible_refine_in = nn.Linear(embed_dim * 2, embed_dim)
+        self.infrared_refine_in = nn.Linear(embed_dim * 2, embed_dim)
+        self.visible_refine_context = nn.Linear(embed_dim, embed_dim * 2)
+        self.infrared_refine_context = nn.Linear(embed_dim, embed_dim * 2)
+        self.visible_refine_out = nn.Linear(embed_dim, embed_dim)
+        self.infrared_refine_out = nn.Linear(embed_dim, embed_dim)
 
         self.reset_parameters()
 
@@ -92,10 +89,14 @@ class EntityStructureGuidedFeatureRefiner(nn.Module):
                 nn.init.constant_(module.weight, 1.0)
 
         # Start from an identity refinement path so the original predictor remains stable.
-        nn.init.zeros_(self.visible_refine[-1].weight)
-        nn.init.zeros_(self.visible_refine[-1].bias)
-        nn.init.zeros_(self.infrared_refine[-1].weight)
-        nn.init.zeros_(self.infrared_refine[-1].bias)
+        nn.init.zeros_(self.visible_refine_context.weight)
+        nn.init.zeros_(self.visible_refine_context.bias)
+        nn.init.zeros_(self.infrared_refine_context.weight)
+        nn.init.zeros_(self.infrared_refine_context.bias)
+        nn.init.zeros_(self.visible_refine_out.weight)
+        nn.init.zeros_(self.visible_refine_out.bias)
+        nn.init.zeros_(self.infrared_refine_out.weight)
+        nn.init.zeros_(self.infrared_refine_out.bias)
 
         # Start from a conservative refinement gate.
         nn.init.zeros_(self.visible_gate[-1].weight)
@@ -142,15 +143,6 @@ class EntityStructureGuidedFeatureRefiner(nn.Module):
             node_confidence=infrared_node_confidence,
         )
 
-        visible_guidance = (
-            self.config.entity_support_weight * visible_entity_support
-            + self.config.node_support_weight * visible_node_support
-        ).clamp_(0., 1.)
-        infrared_guidance = (
-            self.config.entity_support_weight * infrared_entity_support
-            + self.config.node_support_weight * infrared_node_support
-        ).clamp_(0., 1.)
-
         entity_context = self._build_entity_context(
             visible_entities["entity_prototypes"],
             infrared_entities["entity_prototypes"],
@@ -170,45 +162,33 @@ class EntityStructureGuidedFeatureRefiner(nn.Module):
             self.infrared_gate(torch.stack([infrared_entity_support, infrared_node_support], dim=-1))
         )
 
-        visible_delta = self.visible_refine(
-            torch.cat(
-                [
-                    x_feat_v,
-                    visible_patch_context,
-                    entity_context.unsqueeze(1).expand(-1, x_feat_v.shape[1], -1),
-                ],
-                dim=-1,
-            )
+        visible_delta = self._apply_conditioned_refinement(
+            x_feat_v,
+            visible_patch_context,
+            entity_context,
+            self.visible_refine_norm,
+            self.visible_refine_in,
+            self.visible_refine_context,
+            self.visible_refine_out,
         )
-        infrared_delta = self.infrared_refine(
-            torch.cat(
-                [
-                    x_feat_i,
-                    infrared_patch_context,
-                    entity_context.unsqueeze(1).expand(-1, x_feat_i.shape[1], -1),
-                ],
-                dim=-1,
-            )
+        infrared_delta = self._apply_conditioned_refinement(
+            x_feat_i,
+            infrared_patch_context,
+            entity_context,
+            self.infrared_refine_norm,
+            self.infrared_refine_in,
+            self.infrared_refine_context,
+            self.infrared_refine_out,
         )
 
         x_feat_v_refined = x_feat_v + visible_gate * visible_delta
         x_feat_i_refined = x_feat_i + infrared_gate * infrared_delta
 
         refinement_outputs = {
-            "pair_weights": pair_weights,
-            "visible_entity_weights": visible_entity_weights,
-            "infrared_entity_weights": infrared_entity_weights,
-            "visible_node_confidence": visible_node_confidence,
-            "infrared_node_confidence": infrared_node_confidence,
-            "visible_entity_support": visible_entity_support,
-            "infrared_entity_support": infrared_entity_support,
-            "visible_node_support": visible_node_support,
-            "infrared_node_support": infrared_node_support,
-            "visible_target_guidance": visible_guidance,
-            "infrared_target_guidance": infrared_guidance,
-            "entity_context": entity_context,
-            "visible_refine_gate": visible_gate.squeeze(-1),
-            "infrared_refine_gate": infrared_gate.squeeze(-1),
+            # These are used only for detached debug metrics in the criterion.
+            "pair_weights": pair_weights.detach(),
+            "visible_refine_gate": visible_gate.squeeze(-1).detach(),
+            "infrared_refine_gate": infrared_gate.squeeze(-1).detach(),
         }
         return x_feat_v_refined, x_feat_i_refined, refinement_outputs
 
@@ -224,6 +204,25 @@ class EntityStructureGuidedFeatureRefiner(nn.Module):
             flat_weights.scatter_(1, best_indices, flat_weights.new_ones((batch_size, 1)))
 
         return flat_weights.view(batch_size, visible_entity_count, infrared_entity_count)
+
+    @staticmethod
+    def _apply_conditioned_refinement(
+        x_feat: torch.Tensor,
+        patch_context: torch.Tensor,
+        entity_context: torch.Tensor,
+        refine_norm: nn.LayerNorm,
+        refine_in: nn.Linear,
+        refine_context: nn.Linear,
+        refine_out: nn.Linear,
+    ) -> torch.Tensor:
+        refine_input = torch.cat([x_feat, patch_context], dim=-1)
+        hidden = refine_in(refine_norm(refine_input))
+
+        # Treat the entity context as sample-level conditioning instead of
+        # concatenating the same token to every patch before the large matmul.
+        scale, shift = refine_context(entity_context).chunk(2, dim=-1)
+        hidden = hidden * (1. + scale.unsqueeze(1)) + shift.unsqueeze(1)
+        return refine_out(F.gelu(hidden))
 
     def _align_cross_modal_nodes(
         self,

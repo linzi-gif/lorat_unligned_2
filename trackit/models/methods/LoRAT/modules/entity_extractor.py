@@ -43,7 +43,8 @@ class TargetGuidedEntityExtractor(nn.Module):
 
         reduced_dim = self.config.reduced_dim
         rel_dim = reduced_dim // 4
-        edge_hidden_dim = max(reduced_dim, 96)
+        node_hidden_dim = max(reduced_dim // 2, 32)
+        edge_hidden_dim = max(node_hidden_dim, 64)
 
         self.search_norm = nn.LayerNorm(embed_dim)
         self.template_norm = nn.LayerNorm(embed_dim)
@@ -66,9 +67,16 @@ class TargetGuidedEntityExtractor(nn.Module):
             nn.Linear(reduced_dim // 2, 1),
         )
 
+        self.join_node_encoder = nn.Sequential(
+            nn.LayerNorm(reduced_dim + 2),
+            nn.Linear(reduced_dim + 2, node_hidden_dim),
+            nn.GELU(),
+            nn.Linear(node_hidden_dim, node_hidden_dim),
+        )
+
         self.rel_embed = nn.Parameter(torch.zeros(self.config.local_window ** 2 - 1, rel_dim))
 
-        edge_dim = reduced_dim * 4 + rel_dim + 8
+        edge_dim = node_hidden_dim * 2 + rel_dim + 8
         self.join_mlp = nn.Sequential(
             nn.Linear(edge_dim, edge_hidden_dim),
             nn.GELU(),
@@ -83,16 +91,29 @@ class TargetGuidedEntityExtractor(nn.Module):
             self.height,
             self.config.local_window,
         )
+        neighbor_edge_index_map, undirected_edge_index, undirected_edge_offsets, undirected_edge_rel_index = self._build_undirected_edge_index_map(
+            self.width,
+            self.height,
+            self.config.local_window,
+        )
         coords = self._build_patch_coords(self.width, self.height)
         dist2 = (offsets.to(torch.float32) ** 2).sum(dim=-1)
         gaussian = torch.exp(-dist2 / (2 * (self.config.local_sigma ** 2)))
+        undirected_dist2 = (undirected_edge_offsets.to(torch.float32) ** 2).sum(dim=-1)
+        undirected_gaussian = torch.exp(-undirected_dist2 / (2 * (self.config.local_sigma ** 2)))
 
         self.register_buffer("neighbor_keep_indices", keep_indices, persistent=False)
         self.register_buffer("neighbor_index_map", neighbor_index_map, persistent=False)
         self.register_buffer("neighbor_valid_map", neighbor_valid_map, persistent=False)
+        self.register_buffer("neighbor_edge_index_map", neighbor_edge_index_map, persistent=False)
         self.register_buffer("neighbor_offsets", offsets.to(torch.float32), persistent=False)
         self.register_buffer("neighbor_dist2", dist2, persistent=False)
         self.register_buffer("neighbor_gaussian_prior", gaussian, persistent=False)
+        self.register_buffer("undirected_edge_index", undirected_edge_index, persistent=False)
+        self.register_buffer("undirected_edge_offsets", undirected_edge_offsets.to(torch.float32), persistent=False)
+        self.register_buffer("undirected_edge_dist2", undirected_dist2, persistent=False)
+        self.register_buffer("undirected_edge_gaussian_prior", undirected_gaussian, persistent=False)
+        self.register_buffer("undirected_edge_rel_index", undirected_edge_rel_index, persistent=False)
         self.register_buffer("patch_coords", coords, persistent=False)
 
         self.reset_parameters()
@@ -157,51 +178,17 @@ class TargetGuidedEntityExtractor(nn.Module):
         selected_entity_masks = self._gather_from_entities(candidate_masks, selected_entity_indices)
         selected_entity_prototypes = self._gather_from_entities(entity_stats["entity_prototypes"], selected_entity_indices)
         selected_entity_centers = self._gather_from_entities(entity_stats["entity_centers"], selected_entity_indices)
-        selected_entity_areas = self._gather_from_entities(entity_stats["entity_areas"], selected_entity_indices)
-        selected_entity_internal_affinity = self._gather_from_entities(entity_stats["entity_internal_affinity"], selected_entity_indices)
-        selected_entity_response = self._gather_from_entities(entity_stats["entity_response_mean"], selected_entity_indices)
-        selected_entity_membership = self._gather_from_entities(entity_stats["entity_membership_mean"], selected_entity_indices)
-        selected_seed_indices = self._gather_from_entities(seed_indices, selected_entity_indices)
-        selected_seed_scores = self._gather_from_entities(seed_scores, selected_entity_indices)
-        selected_seed_radii = self._gather_from_entities(seed_radii, selected_entity_indices)
-
         patch_coords = self.patch_coords.to(dtype=x_tokens.dtype, device=x_tokens.device).unsqueeze(0).expand(batch_size, -1, -1)
-        entity_masks_hard = selected_entity_masks > self.config.mask_threshold
-        matching_embeddings = F.normalize(selected_entity_prototypes, dim=-1)
 
         return {
             "response_map": response_map,
             "peak_score_map": peak_score_map,
-            "seed_score_map": seed_score_map,
-            "radius_map": radius_map,
-            "selected_seed_map": selected_seed_map.view(batch_size, self.height, self.width),
-            "seed_indices": seed_indices,
-            "seed_scores": seed_scores,
-            "seed_radii": seed_radii,
-            "local_join_prob": join_prob,
-            "local_initial_affinity": initial_affinity,
-            "local_neighbor_valid": local_graph_cache["neighbor_valid"],
-            "local_neighbor_offsets": self.neighbor_offsets.to(dtype=x_tokens.dtype, device=x_tokens.device),
             "patch_coords": patch_coords,
             "patch_features": x_tokens,
-            "patch_features_reduced": x_low,
-            "candidate_entity_masks": candidate_masks.view(batch_size, self.config.num_seeds, self.height, self.width),
-            "candidate_entity_scores": entity_stats["entity_scores"],
-            "entity_masks": selected_entity_masks.view(batch_size, self.config.num_entities, self.height, self.width),
             "entity_masks_flat": selected_entity_masks,
-            "entity_masks_hard": entity_masks_hard.view(batch_size, self.config.num_entities, self.height, self.width),
             "entity_prototypes": selected_entity_prototypes,
             "entity_scores": selected_entity_scores,
             "entity_centers": selected_entity_centers,
-            "entity_areas": selected_entity_areas,
-            "entity_internal_affinity": selected_entity_internal_affinity,
-            "entity_response_mean": selected_entity_response,
-            "entity_membership_mean": selected_entity_membership,
-            "entity_seed_indices": selected_seed_indices,
-            "entity_seed_scores": selected_seed_scores,
-            "entity_seed_radii": selected_seed_radii,
-            "matching_embeddings": matching_embeddings,
-            "entity_selection_indices": selected_entity_indices,
         }
 
     def _compute_peak_score_map(self, response_map: torch.Tensor) -> torch.Tensor:
@@ -284,12 +271,14 @@ class TargetGuidedEntityExtractor(nn.Module):
         return local_graph_cache, join_prob, initial_affinity, candidate_masks, entity_stats
 
     def _build_local_graph_cache(self, batch_size: int, dtype: torch.dtype, device: torch.device) -> Dict[str, torch.Tensor]:
-        num_neighbors = self.neighbor_offsets.shape[0]
         return {
             "neighbor_valid": self.neighbor_valid_map.to(dtype=dtype, device=device).unsqueeze(0).expand(batch_size, -1, -1),
-            "offset_features": self.neighbor_offsets.to(dtype=dtype, device=device).view(1, 1, num_neighbors, 2).expand(batch_size, self.num_patches, -1, -1),
-            "dist_features": self.neighbor_dist2.to(dtype=dtype, device=device).view(1, 1, num_neighbors, 1).expand(batch_size, self.num_patches, -1, -1),
-            "rel_embed": self.rel_embed.to(dtype=dtype, device=device).view(1, 1, num_neighbors, self.rel_embed.shape[-1]).expand(batch_size, self.num_patches, -1, -1),
+            "neighbor_edge_index": self.neighbor_edge_index_map.to(device=device).unsqueeze(0).expand(batch_size, -1, -1),
+            "undirected_edge_index": self.undirected_edge_index.to(device=device),
+            "undirected_offset_features": self.undirected_edge_offsets.to(dtype=dtype, device=device).unsqueeze(0).expand(batch_size, -1, -1),
+            "undirected_dist_features": self.undirected_edge_dist2.to(dtype=dtype, device=device).view(1, -1, 1).expand(batch_size, -1, -1),
+            "undirected_gaussian_prior": self.undirected_edge_gaussian_prior.to(dtype=dtype, device=device).unsqueeze(0).expand(batch_size, -1),
+            "undirected_rel_index": self.undirected_edge_rel_index.to(device=device),
         }
 
     def _predict_join_probability(
@@ -299,40 +288,52 @@ class TargetGuidedEntityExtractor(nn.Module):
         seed_scores: torch.Tensor,
         local_graph_cache: Dict[str, torch.Tensor],
     ):
-        neighbor_feat = self._gather_local_neighbors(x_low)
-        neighbor_response = self._gather_local_neighbors(response_conf)
-        neighbor_seed = self._gather_local_neighbors(seed_scores)
-        neighbor_valid = local_graph_cache["neighbor_valid"]
+        node_confidence = self._compute_node_confidence(response_conf, seed_scores)
+        local_graph_cache["node_confidence"] = node_confidence
 
-        center_feat = x_low.unsqueeze(2).expand(-1, -1, self.neighbor_offsets.shape[0], -1)
-        center_response = response_conf.unsqueeze(-1).expand(-1, -1, self.neighbor_offsets.shape[0])
-        center_seed = seed_scores.unsqueeze(-1).expand(-1, -1, self.neighbor_offsets.shape[0])
+        node_input = torch.cat([x_low, response_conf.unsqueeze(-1), seed_scores.unsqueeze(-1)], dim=-1)
+        node_features = F.normalize(self.join_node_encoder(node_input), dim=-1)
 
-        abs_diff = (neighbor_feat - center_feat).abs()
-        prod = neighbor_feat * center_feat
+        edge_index = local_graph_cache["undirected_edge_index"]
+        edge_src = edge_index[:, 0]
+        edge_dst = edge_index[:, 1]
 
-        initial_affinity = F.cosine_similarity(center_feat, neighbor_feat, dim=-1, eps=self.eps)
-        initial_affinity = initial_affinity * self.neighbor_gaussian_prior.to(dtype=x_low.dtype, device=x_low.device).view(1, 1, -1)
-        initial_affinity = initial_affinity * neighbor_valid
+        src_node = node_features[:, edge_src, :]
+        dst_node = node_features[:, edge_dst, :]
+        src_feat = x_low[:, edge_src, :]
+        dst_feat = x_low[:, edge_dst, :]
+        src_response = response_conf[:, edge_src]
+        dst_response = response_conf[:, edge_dst]
+        src_seed = seed_scores[:, edge_src]
+        dst_seed = seed_scores[:, edge_dst]
+
+        abs_diff = (src_node - dst_node).abs()
+        prod = src_node * dst_node
+
+        initial_affinity = F.cosine_similarity(src_feat, dst_feat, dim=-1, eps=self.eps)
+        initial_affinity = initial_affinity * local_graph_cache["undirected_gaussian_prior"]
+
+        rel_embed = self.rel_embed[local_graph_cache["undirected_rel_index"]]
+        rel_embed = rel_embed.to(dtype=x_low.dtype, device=x_low.device).unsqueeze(0).expand(x_low.shape[0], -1, -1)
 
         edge_features = torch.cat(
             [
-                center_feat,
-                neighbor_feat,
                 abs_diff,
                 prod,
-                local_graph_cache["offset_features"],
-                local_graph_cache["dist_features"],
-                local_graph_cache["rel_embed"],
+                local_graph_cache["undirected_offset_features"],
+                local_graph_cache["undirected_dist_features"],
+                rel_embed,
                 initial_affinity.unsqueeze(-1),
-                center_response.unsqueeze(-1),
-                neighbor_response.unsqueeze(-1),
-                center_seed.unsqueeze(-1),
-                neighbor_seed.unsqueeze(-1),
+                (0.5 * (src_response + dst_response)).unsqueeze(-1),
+                (src_response - dst_response).abs().unsqueeze(-1),
+                (0.5 * (src_seed + dst_seed)).unsqueeze(-1),
+                (src_seed - dst_seed).abs().unsqueeze(-1),
             ],
             dim=-1,
         )
-        join_prob = torch.sigmoid(self.join_mlp(edge_features)).squeeze(-1) * neighbor_valid
+        join_prob_undirected = torch.sigmoid(self.join_mlp(edge_features)).squeeze(-1)
+        join_prob = self._expand_undirected_edge_values(join_prob_undirected, local_graph_cache)
+        initial_affinity = self._expand_undirected_edge_values(initial_affinity, local_graph_cache)
         return join_prob, initial_affinity
 
     def _soft_region_growing(
@@ -349,15 +350,16 @@ class TargetGuidedEntityExtractor(nn.Module):
         masks.scatter_(2, seed_indices.unsqueeze(-1), masks.new_ones((batch_size, num_seeds, 1)))
 
         neighbor_valid = local_graph_cache["neighbor_valid"]
-        valid_denominator = neighbor_valid.unsqueeze(1).sum(dim=-1).clamp_min(1.)
+        sender_confidence = self._gather_local_neighbors(local_graph_cache["node_confidence"]) * neighbor_valid
+        confidence_denominator = sender_confidence.unsqueeze(1).sum(dim=-1).clamp_min(1.)
         response_gate = response_conf.unsqueeze(1)
 
         for _ in range(self.config.propagation_steps):
             neighbor_mask = self._gather_local_neighbors(masks, patch_dim=2)
 
-            propagated = neighbor_mask * join_prob.unsqueeze(1)
+            propagated = neighbor_mask * join_prob.unsqueeze(1) * sender_confidence.unsqueeze(1)
             propagated_max = propagated.amax(dim=-1)
-            propagated_mean = propagated.sum(dim=-1) / valid_denominator
+            propagated_mean = propagated.sum(dim=-1) / confidence_denominator
             grown = 0.5 * (propagated_max + propagated_mean) * response_gate
             masks = torch.maximum(masks, grown).clamp_(0., 1.)
 
@@ -397,12 +399,8 @@ class TargetGuidedEntityExtractor(nn.Module):
         entity_scores = entity_scores * seed_scores.clamp_min(0.)
 
         return {
-            "entity_areas": areas,
             "entity_prototypes": prototypes,
             "entity_centers": centers,
-            "entity_response_mean": response_mean,
-            "entity_membership_mean": membership_mean,
-            "entity_internal_affinity": internal_affinity,
             "entity_scores": entity_scores,
         }
 
@@ -495,6 +493,65 @@ class TargetGuidedEntityExtractor(nn.Module):
             torch.tensor(neighbor_valid, dtype=torch.bool),
         )
 
+    @staticmethod
+    def _build_undirected_edge_index_map(width: int, height: int, window: int):
+        radius = window // 2
+        canonical_slot = {}
+        slot_index = 0
+        for dv in range(-radius, radius + 1):
+            for du in range(-radius, radius + 1):
+                if du == 0 and dv == 0:
+                    continue
+                if du >= 0 and dv >= 0:
+                    canonical_slot[(abs(du), abs(dv))] = slot_index
+                slot_index += 1
+
+        edge_id_by_pair = {}
+        edge_indices = []
+        edge_offsets = []
+        edge_rel_index = []
+        neighbor_edge_index = []
+
+        for y in range(height):
+            for x in range(width):
+                center_index = y * width + x
+                current_edge_indices = []
+                for dv in range(-radius, radius + 1):
+                    for du in range(-radius, radius + 1):
+                        if du == 0 and dv == 0:
+                            continue
+                        nx = x + du
+                        ny = y + dv
+                        valid = 0 <= nx < width and 0 <= ny < height
+                        if not valid:
+                            current_edge_indices.append(0)
+                            continue
+
+                        neighbor_index = ny * width + nx
+                        pair = (min(center_index, neighbor_index), max(center_index, neighbor_index))
+                        edge_index = edge_id_by_pair.get(pair)
+                        if edge_index is None:
+                            edge_index = len(edge_indices)
+                            edge_id_by_pair[pair] = edge_index
+                            edge_indices.append(pair)
+                            edge_offsets.append((abs(du) / max(radius, 1), abs(dv) / max(radius, 1)))
+                            edge_rel_index.append(canonical_slot[(abs(du), abs(dv))])
+                        current_edge_indices.append(edge_index)
+                neighbor_edge_index.append(current_edge_indices)
+
+        return (
+            torch.tensor(neighbor_edge_index, dtype=torch.long),
+            torch.tensor(edge_indices, dtype=torch.long),
+            torch.tensor(edge_offsets, dtype=torch.float32),
+            torch.tensor(edge_rel_index, dtype=torch.long),
+        )
+
+    def _expand_undirected_edge_values(self, edge_values: torch.Tensor, local_graph_cache: Dict[str, torch.Tensor]) -> torch.Tensor:
+        neighbor_edge_index = local_graph_cache["neighbor_edge_index"]
+        expanded = torch.gather(edge_values, 1, neighbor_edge_index.view(edge_values.shape[0], -1))
+        expanded = expanded.view(edge_values.shape[0], self.num_patches, neighbor_edge_index.shape[-1])
+        return expanded * local_graph_cache["neighbor_valid"]
+
     def _gather_local_neighbors(self, source: torch.Tensor, patch_dim: int | None = None) -> torch.Tensor:
         original_dim = source.dim()
         if patch_dim is None:
@@ -529,3 +586,6 @@ class TargetGuidedEntityExtractor(nn.Module):
     @staticmethod
     def _inverse_softplus(value: float) -> float:
         return math.log(math.expm1(value))
+
+    def _compute_node_confidence(self, response_conf: torch.Tensor, seed_scores: torch.Tensor) -> torch.Tensor:
+        return (0.75 * response_conf + 0.25 * seed_scores.clamp(0., 1.)).clamp_(0., 1.)

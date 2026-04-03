@@ -74,24 +74,9 @@ class CrossModalEntityMatchingModule(nn.Module):
             + self.config.edge_score_weight * edge_score
         )
 
-        best_pair_flat = entity_match_scores.view(entity_match_scores.shape[0], -1).argmax(dim=-1)
-        infrared_entity_count = entity_match_scores.shape[2]
-        best_visible_indices = best_pair_flat // infrared_entity_count
-        best_infrared_indices = best_pair_flat % infrared_entity_count
-
         return {
-            "visible_node_embeddings": visible_nodes,
-            "infrared_node_embeddings": infrared_nodes,
-            "visible_graph_embeddings": visible_graph,
-            "infrared_graph_embeddings": infrared_graph,
-            "pairwise_node_similarity": node_similarity,
             "node_match_matrix": node_match_matrix,
-            "global_similarity": global_similarity,
-            "node_match_score": node_match_score,
-            "edge_score": edge_score,
             "entity_match_scores": entity_match_scores,
-            "best_visible_indices": best_visible_indices,
-            "best_infrared_indices": best_infrared_indices,
         }
 
     def _compute_node_similarity(
